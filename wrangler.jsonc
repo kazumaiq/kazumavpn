@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kazumavpn",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-25",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.01
+    }
+  },
+  "vars": {
+    "NODE_NAME": "KazumaVPN",
+    "DOH_URL": "https://cloudflare-dns.com/dns-query",
+    "PROXY_IP": "",
+    "CUSTOM_DOMAINS": ""
+  }
+}
