@@ -1,6 +1,7 @@
 export interface ParsedProxyEndpoint {
   host: string;
   port: number;
+  explicitPort?: boolean;
 }
 
 export interface CustomDomainNode {
@@ -47,6 +48,7 @@ export function parseProxyEndpoint(raw: string): ParsedProxyEndpoint | null {
 
   let host = "";
   let portStr = "443";
+  let explicitPort = false;
 
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
@@ -60,6 +62,7 @@ export function parseProxyEndpoint(raw: string): ParsedProxyEndpoint | null {
         return null;
       }
       portStr = rest.slice(1);
+      explicitPort = true;
     }
   } else {
     const firstColon = trimmed.indexOf(":");
@@ -67,6 +70,7 @@ export function parseProxyEndpoint(raw: string): ParsedProxyEndpoint | null {
     if (firstColon !== -1 && firstColon === lastColon) {
       host = trimmed.slice(0, lastColon).trim();
       portStr = trimmed.slice(lastColon + 1).trim();
+      explicitPort = true;
     } else if (firstColon === -1) {
       host = trimmed;
     } else {
@@ -87,7 +91,7 @@ export function parseProxyEndpoint(raw: string): ParsedProxyEndpoint | null {
     return null;
   }
 
-  return { host, port };
+  return { host, port, explicitPort };
 }
 
 export function parseProxyIpList(raw: string | undefined): ParsedProxyEndpoint[] {

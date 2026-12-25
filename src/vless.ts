@@ -228,18 +228,52 @@ function createWebSocketReadableStream(
   earlyData: ArrayBuffer | null,
 ): ReadableStream<Uint8Array> {
   let closed = false;
+  let frameQueue: Promise<void> = Promise.resolve();
+
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const safeClose = () => {
+      const enqueueFrame = (data: unknown) => {
         if (closed) {
           return;
         }
-        closed = true;
-        try {
-          controller.close();
-        } catch {
-          // Stream already closed
+        const syncChunk = toUint8Array(data);
+        if (syncChunk) {
+          frameQueue = frameQueue.then(() => {
+            if (!closed) {
+              controller.enqueue(syncChunk);
+            }
+          });
+          return;
         }
+        if (data instanceof Blob) {
+          frameQueue = frameQueue
+            .then(async () => {
+              const buf = await data.arrayBuffer();
+              if (!closed) {
+                controller.enqueue(new Uint8Array(buf));
+              }
+            })
+            .catch((err) => {
+              if (!closed) {
+                closed = true;
+                controller.error(err);
+              }
+            });
+        }
+      };
+
+      const safeClose = () => {
+        frameQueue = frameQueue.then(() => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        });
       };
 
       const safeError = (err: unknown) => {
@@ -251,13 +285,7 @@ function createWebSocketReadableStream(
       };
 
       server.addEventListener("message", (event) => {
-        if (closed) {
-          return;
-        }
-        const chunk = toUint8Array(event.data);
-        if (chunk) {
-          controller.enqueue(chunk);
-        }
+        enqueueFrame(event.data);
       });
 
       server.addEventListener("close", () => {
@@ -273,7 +301,7 @@ function createWebSocketReadableStream(
       });
 
       if (earlyData) {
-        controller.enqueue(new Uint8Array(earlyData));
+        enqueueFrame(earlyData);
       }
     },
     cancel() {
@@ -412,6 +440,9 @@ export function attachVlessSession(
   const fetchFn = deps.fetchFn ?? fetch;
 
   const readable = createWebSocketReadableStream(server, earlyData);
+  if ("binaryType" in server) {
+    server.binaryType = "arraybuffer";
+  }
   server.accept();
 
   const remoteState: {
@@ -465,6 +496,9 @@ export function attachVlessSession(
   ): Promise<void> => {
     bufferEarlyChunk(initialPayload);
 
+    const resolveFallbackPort = (candidate: ParsedProxyEndpoint): number =>
+      candidate.explicitPort ? candidate.port : targetPort;
+
     const tryFallbackAt = (index: number): { started: true } | { started: false } => {
       for (let i = index; i < proxyIps.length; i += 1) {
         if (remoteState.closed || server.readyState !== WebSocket.OPEN) {
@@ -475,7 +509,7 @@ export function attachVlessSession(
         try {
           fallbackSocket = connectFn({
             hostname: candidate.host,
-            port: candidate.port,
+            port: resolveFallbackPort(candidate),
           });
           remoteState.socket = fallbackSocket;
           const replay = concatChunks(remoteState.earlyChunks);
@@ -533,7 +567,7 @@ export function attachVlessSession(
         try {
           fallbackSocket = connectFn({
             hostname: candidate.host,
-            port: candidate.port,
+            port: resolveFallbackPort(candidate),
           });
           remoteState.socket = fallbackSocket;
           const replay = concatChunks(remoteState.earlyChunks);

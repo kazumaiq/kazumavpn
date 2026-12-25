@@ -131,6 +131,8 @@ function createMockWebSocket() {
   const sent: Uint8Array[] = [];
   const waiters: Array<{ count: number; resolve: () => void }> = [];
   let accepted = false;
+  let binaryType: "blob" | "arraybuffer" = "blob";
+  let binaryTypeAtAccept: "blob" | "arraybuffer" | null = null;
   let readyState: number = WebSocket.OPEN;
   let closeCode: number | null = null;
   let closeReason: string | null = null;
@@ -148,8 +150,15 @@ function createMockWebSocket() {
     get readyState() {
       return readyState;
     },
+    get binaryType() {
+      return binaryType;
+    },
+    set binaryType(value: "blob" | "arraybuffer") {
+      binaryType = value;
+    },
     accept() {
       accepted = true;
+      binaryTypeAtAccept = binaryType;
     },
     addEventListener: target.addEventListener.bind(target),
     removeEventListener: target.removeEventListener.bind(target),
@@ -184,6 +193,9 @@ function createMockWebSocket() {
     get accepted() {
       return accepted;
     },
+    get binaryTypeAtAccept() {
+      return binaryTypeAtAccept;
+    },
     get closeCode() {
       return closeCode;
     },
@@ -208,9 +220,9 @@ function createMockWebSocket() {
         });
       });
     },
-    emitMessage(data: ArrayBuffer | Uint8Array) {
+    emitMessage(data: ArrayBuffer | Uint8Array | Blob) {
       const payload =
-        data instanceof ArrayBuffer
+        data instanceof Blob || data instanceof ArrayBuffer
           ? data
           : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
       target.dispatchEvent(new MessageEvent("message", { data: payload }));
@@ -226,14 +238,17 @@ describe("config helpers", () => {
     expect(parseProxyEndpoint("proxy.example.com")).toEqual({
       host: "proxy.example.com",
       port: 443,
+      explicitPort: false,
     });
     expect(parseProxyEndpoint("1.2.3.4:8443")).toEqual({
       host: "1.2.3.4",
       port: 8443,
+      explicitPort: true,
     });
     expect(parseProxyEndpoint("[2606:4700::1]:443")).toEqual({
       host: "2606:4700::1",
       port: 443,
+      explicitPort: true,
     });
     expect(parseProxyEndpoint("bad host:443")).toBeNull();
     expect(parseProxyEndpoint("example.com:99999")).toBeNull();
@@ -364,15 +379,15 @@ describe("decodeEarlyData & extractProxyIpOverride", () => {
   it("extracts proxyip from query, path, or %3F-encoded pathname", () => {
     expect(
       extractProxyIpOverride(new URL("https://example.com/ws?proxyip=1.2.3.4:8443")),
-    ).toEqual({ host: "1.2.3.4", port: 8443 });
+    ).toEqual({ host: "1.2.3.4", port: 8443, explicitPort: true });
     expect(
       extractProxyIpOverride(new URL("https://example.com/proxyip=proxy.test:443")),
-    ).toEqual({ host: "proxy.test", port: 443 });
+    ).toEqual({ host: "proxy.test", port: 443, explicitPort: true });
     expect(
       extractProxyIpOverride(
         new URL("https://example.com/ws%3Fed=2048%26proxyip=1.2.3.4:8443"),
       ),
-    ).toEqual({ host: "1.2.3.4", port: 8443 });
+    ).toEqual({ host: "1.2.3.4", port: 8443, explicitPort: true });
   });
 });
 
@@ -391,7 +406,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     expect(res.headers.get("Sec-WebSocket-Protocol")).toBeNull();
   });
 
-  it("relays TCP traffic bidirectionally and prepends VLESS response header [0, 0]", async () => {
+  it("relays TCP traffic bidirectionally, sets binaryType before accept(), and prepends [0, 0]", async () => {
     const responseBody = new TextEncoder().encode("HELLO-WORLD");
     const mockSocket = createMockSocket({
       incomingChunks: [responseBody],
@@ -409,6 +424,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     });
 
     expect(mockWs.accepted).toBe(true);
+    expect(mockWs.binaryTypeAtAccept).toBe("arraybuffer");
 
     const vlessBuf = buildVlessPacket({
       uuid: TEST_UUID,
@@ -436,6 +452,86 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("HELLO-WORLD");
   });
 
+  it("handles Blob binary WebSocket frames defensively in FIFO order", async () => {
+    const mockSocket = createMockSocket({
+      incomingChunks: [new TextEncoder().encode("BLOB-OK")],
+      keepOpen: true,
+    });
+    const mockWs = createMockWebSocket();
+    const config = makeTestConfig();
+
+    const sessionPromise = attachVlessSession(mockWs.ws, null, [], config, {
+      connectFn: () => mockSocket.socket,
+    });
+
+    const vlessBuf = buildVlessPacket({
+      uuid: TEST_UUID,
+      command: 1,
+      port: 80,
+      addressType: 1,
+      addressBytes: new Uint8Array([93, 184, 216, 34]),
+      payload: new TextEncoder().encode("PART-1"),
+    });
+    mockWs.emitMessage(new Blob([vlessBuf]));
+    mockWs.emitMessage(new Blob([new TextEncoder().encode("PART-2")]));
+
+    await mockWs.waitForSent(1);
+    mockWs.emitClose();
+    await sessionPromise;
+
+    expect(mockSocket.written.map((c) => new TextDecoder().decode(c))).toEqual([
+      "PART-1",
+      "PART-2",
+    ]);
+    expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("BLOB-OK");
+  });
+
+  it("uses targetPort when ProxyIP omits explicit port and explicit port otherwise", async () => {
+    const emptyDirect = createMockSocket({ incomingChunks: [] });
+    const emptyProxyImplicit = createMockSocket({ incomingChunks: [] });
+    const okProxyExplicit = createMockSocket({
+      incomingChunks: [new TextEncoder().encode("PORT-OK")],
+    });
+    const mockWs = createMockWebSocket();
+    const calls: Array<{ hostname: string; port: number }> = [];
+
+    const config = makeTestConfig("implicit.example.com,explicit.example.com:8443");
+    const sessionPromise = attachVlessSession(
+      mockWs.ws,
+      null,
+      config.proxyIps,
+      config,
+      {
+        connectFn: (addr) => {
+          calls.push(addr as { hostname: string; port: number });
+          if (calls.length === 1) return emptyDirect.socket;
+          if (calls.length === 2) return emptyProxyImplicit.socket;
+          return okProxyExplicit.socket;
+        },
+      },
+    );
+
+    mockWs.emitMessage(
+      buildVlessPacket({
+        uuid: TEST_UUID,
+        command: 1,
+        port: 80,
+        addressType: 1,
+        addressBytes: new Uint8Array([172, 67, 1, 9]),
+        payload: new TextEncoder().encode("GET / HTTP/1.1\r\n\r\n"),
+      }),
+    );
+
+    await sessionPromise;
+
+    expect(calls).toEqual([
+      { hostname: "172.67.1.9", port: 80 },
+      { hostname: "implicit.example.com", port: 80 },
+      { hostname: "explicit.example.com", port: 8443 },
+    ]);
+    expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("PORT-OK");
+  });
+
   it("falls back to PROXY_IP when direct connect throws without blocking subsequent frames", async () => {
     const fallbackSocket = createMockSocket({
       incomingChunks: [new TextEncoder().encode("FROM-FALLBACK")],
@@ -448,7 +544,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     const sessionPromise = attachVlessSession(
       mockWs.ws,
       null,
-      [{ host: "fallback.example.com", port: 8443 }],
+      [{ host: "fallback.example.com", port: 8443, explicitPort: true }],
       config,
       {
         connectFn: (addr) => {
@@ -503,8 +599,8 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
       mockWs.ws,
       null,
       [
-        { host: "p1.example.com", port: 443 },
-        { host: "p2.example.com", port: 443 },
+        { host: "p1.example.com", port: 443, explicitPort: true },
+        { host: "p2.example.com", port: 443, explicitPort: true },
       ],
       config,
       {
@@ -552,7 +648,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     const sessionPromise = attachVlessSession(
       mockWs.ws,
       null,
-      [{ host: "proxy.backup.net", port: 443 }],
+      [{ host: "proxy.backup.net", port: 443, explicitPort: true }],
       config,
       {
         connectFn: (addr) => {
@@ -575,6 +671,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     // Frame 2: TLS ClientHello sent in a separate frame
     mockWs.emitMessage(new TextEncoder().encode("CLIENT-HELLO"));
     // Close direct socket with 0 incoming bytes to trigger fallback
+    await Promise.resolve();
     await Promise.resolve();
     await emptySocket.socket.close();
 
