@@ -167,13 +167,23 @@ export function extractProxyIpOverride(url: URL): ParsedProxyEndpoint | null {
   if (fromQuery) {
     return parseProxyEndpoint(fromQuery);
   }
-  const match = url.pathname.match(/(?:^|\/)proxyip=([^/]+)/i);
-  if (match && match[1]) {
-    try {
-      return parseProxyEndpoint(decodeURIComponent(match[1]));
-    } catch {
-      return null;
+  let decodedPath = url.pathname;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    // Use raw pathname if malformed percent-encoding
+  }
+  const qIdx = decodedPath.indexOf("?");
+  if (qIdx !== -1) {
+    const embeddedParams = new URLSearchParams(decodedPath.slice(qIdx + 1));
+    const embeddedProxyIp = embeddedParams.get("proxyip");
+    if (embeddedProxyIp) {
+      return parseProxyEndpoint(embeddedProxyIp);
     }
+  }
+  const match = decodedPath.match(/(?:^|\/)proxyip=([^/?&#]+)/i);
+  if (match && match[1]) {
+    return parseProxyEndpoint(match[1]);
   }
   return null;
 }
@@ -273,26 +283,63 @@ function createWebSocketReadableStream(
   });
 }
 
-function selectProxyIp(
+const MAX_EARLY_BUFFER_BYTES = 64 * 1024;
+const MAX_PROXY_IP_CANDIDATES = 3;
+
+function selectProxyIpCandidates(
   url: URL,
   config: AppConfig,
-): ParsedProxyEndpoint | null {
-  const override = extractProxyIpOverride(url);
-  if (override) {
-    return override;
+): ParsedProxyEndpoint[] {
+  const candidates: ParsedProxyEndpoint[] = [];
+  const seen = new Set<string>();
+
+  const addCandidate = (ep: ParsedProxyEndpoint | null) => {
+    if (!ep) {
+      return;
+    }
+    const key = `${ep.host.toLowerCase()}:${ep.port}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    candidates.push(ep);
+  };
+
+  addCandidate(extractProxyIpOverride(url));
+  for (const ep of config.proxyIps) {
+    addCandidate(ep);
+    if (candidates.length >= MAX_PROXY_IP_CANDIDATES) {
+      break;
+    }
   }
-  if (config.proxyIps.length === 0) {
-    return null;
+  return candidates.slice(0, MAX_PROXY_IP_CANDIDATES);
+}
+
+function concatChunks(chunks: Uint8Array[]): Uint8Array {
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
   }
-  const idxBytes = new Uint8Array(1);
-  crypto.getRandomValues(idxBytes);
-  return config.proxyIps[idxBytes[0] % config.proxyIps.length];
+  if (chunks.length === 1) {
+    return chunks[0];
+  }
+  let total = 0;
+  for (const c of chunks) {
+    total += c.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return merged;
 }
 
 async function pipeRemoteToWebSocket(
   remoteSocket: Socket,
   webSocket: WebSocket,
   vlessResponseHeader: Uint8Array,
+  onFirstIncomingData?: () => void,
   onNoIncomingData?: () => Promise<void>,
 ): Promise<void> {
   let headerSent = false;
@@ -302,7 +349,10 @@ async function pipeRemoteToWebSocket(
     await remoteSocket.readable.pipeTo(
       new WritableStream<Uint8Array>({
         write(chunk) {
-          hasIncomingData = true;
+          if (!hasIncomingData) {
+            hasIncomingData = true;
+            onFirstIncomingData?.();
+          }
           if (webSocket.readyState !== WebSocket.OPEN) {
             throw new Error("WebSocket is no longer open");
           }
@@ -354,7 +404,7 @@ async function writeToSocket(socket: Socket, data: Uint8Array): Promise<void> {
 export function attachVlessSession(
   server: WebSocket,
   earlyData: ArrayBuffer | null,
-  proxyIp: ParsedProxyEndpoint | null,
+  proxyIps: ParsedProxyEndpoint[],
   config: AppConfig,
   deps: VlessHandlerDeps = {},
 ): Promise<void> {
@@ -369,11 +419,42 @@ export function attachVlessSession(
     isDns: boolean;
     dnsWriter: WritableStreamDefaultWriter<Uint8Array> | null;
     pipePromise: Promise<void> | null;
+    hasIncomingData: boolean;
+    closed: boolean;
+    earlyChunks: Uint8Array[];
+    earlyBytes: number;
   } = {
     socket: null,
     isDns: false,
     dnsWriter: null,
     pipePromise: null,
+    hasIncomingData: false,
+    closed: false,
+    earlyChunks: [],
+    earlyBytes: 0,
+  };
+
+  const bufferEarlyChunk = (chunk: Uint8Array) => {
+    if (
+      remoteState.hasIncomingData ||
+      chunk.byteLength === 0 ||
+      remoteState.earlyBytes >= MAX_EARLY_BUFFER_BYTES
+    ) {
+      return;
+    }
+    const remaining = MAX_EARLY_BUFFER_BYTES - remoteState.earlyBytes;
+    const toStore =
+      chunk.byteLength <= remaining
+        ? chunk.slice()
+        : chunk.slice(0, remaining);
+    remoteState.earlyChunks.push(toStore);
+    remoteState.earlyBytes += toStore.byteLength;
+  };
+
+  const clearEarlyBuffer = () => {
+    remoteState.hasIncomingData = true;
+    remoteState.earlyChunks = [];
+    remoteState.earlyBytes = 0;
   };
 
   const connectAndPipe = async (
@@ -382,31 +463,108 @@ export function attachVlessSession(
     initialPayload: Uint8Array,
     vlessResponseHeader: Uint8Array,
   ): Promise<void> => {
-    const startProxyFallback = async (): Promise<void> => {
-      if (!proxyIp) {
-        closeWebSocketSafely(server);
+    bufferEarlyChunk(initialPayload);
+
+    const tryFallbackAt = (index: number): { started: true } | { started: false } => {
+      for (let i = index; i < proxyIps.length; i += 1) {
+        if (remoteState.closed || server.readyState !== WebSocket.OPEN) {
+          return { started: false };
+        }
+        const candidate = proxyIps[i];
+        let fallbackSocket: Socket | null = null;
+        try {
+          fallbackSocket = connectFn({
+            hostname: candidate.host,
+            port: candidate.port,
+          });
+          remoteState.socket = fallbackSocket;
+          const replay = concatChunks(remoteState.earlyChunks);
+          const writePromise = writeToSocket(fallbackSocket, replay).catch(
+            (writeError) => {
+              console.error(
+                JSON.stringify({
+                  message: "proxyip fallback write failed",
+                  error:
+                    writeError instanceof Error
+                      ? writeError.message
+                      : String(writeError),
+                }),
+              );
+              closeSocketSafely(fallbackSocket);
+            },
+          );
+          const nextIndex = i + 1;
+          remoteState.pipePromise = writePromise.then(() =>
+            pipeRemoteToWebSocket(
+              fallbackSocket!,
+              server,
+              vlessResponseHeader,
+              clearEarlyBuffer,
+              nextIndex < proxyIps.length
+                ? () => runFallbackLoop(nextIndex)
+                : undefined,
+            ),
+          );
+          return { started: true };
+        } catch (fallbackError) {
+          console.error(
+            JSON.stringify({
+              message: "proxyip fallback connect failed",
+              error:
+                fallbackError instanceof Error
+                  ? fallbackError.message
+                  : String(fallbackError),
+            }),
+          );
+          closeSocketSafely(fallbackSocket);
+        }
+      }
+      return { started: false };
+    };
+
+    const runFallbackLoop = async (startIndex: number): Promise<void> => {
+      for (let i = startIndex; i < proxyIps.length; i += 1) {
+        if (remoteState.closed || server.readyState !== WebSocket.OPEN) {
+          closeWebSocketSafely(server);
+          return;
+        }
+        const candidate = proxyIps[i];
+        let fallbackSocket: Socket | null = null;
+        try {
+          fallbackSocket = connectFn({
+            hostname: candidate.host,
+            port: candidate.port,
+          });
+          remoteState.socket = fallbackSocket;
+          const replay = concatChunks(remoteState.earlyChunks);
+          await writeToSocket(fallbackSocket, replay);
+        } catch (fallbackError) {
+          console.error(
+            JSON.stringify({
+              message: "proxyip fallback failed",
+              error:
+                fallbackError instanceof Error
+                  ? fallbackError.message
+                  : String(fallbackError),
+            }),
+          );
+          closeSocketSafely(fallbackSocket);
+          continue;
+        }
+
+        const nextIndex = i + 1;
+        await pipeRemoteToWebSocket(
+          fallbackSocket,
+          server,
+          vlessResponseHeader,
+          clearEarlyBuffer,
+          nextIndex < proxyIps.length
+            ? () => runFallbackLoop(nextIndex)
+            : undefined,
+        );
         return;
       }
-      try {
-        const fallbackSocket = connectFn({
-          hostname: proxyIp.host,
-          port: proxyIp.port,
-        });
-        remoteState.socket = fallbackSocket;
-        await writeToSocket(fallbackSocket, initialPayload);
-        await pipeRemoteToWebSocket(fallbackSocket, server, vlessResponseHeader);
-      } catch (fallbackError) {
-        console.error(
-          JSON.stringify({
-            message: "proxyip fallback failed",
-            error:
-              fallbackError instanceof Error
-                ? fallbackError.message
-                : String(fallbackError),
-          }),
-        );
-        closeWebSocketSafely(server, 1011, "Upstream connection failed");
-      }
+      closeWebSocketSafely(server, 1011, "Upstream connection failed");
     };
 
     let primarySocket: Socket | null = null;
@@ -425,31 +583,9 @@ export function attachVlessSession(
         }),
       );
       closeSocketSafely(primarySocket);
-      if (proxyIp) {
-        try {
-          const fallbackSocket = connectFn({
-            hostname: proxyIp.host,
-            port: proxyIp.port,
-          });
-          remoteState.socket = fallbackSocket;
-          await writeToSocket(fallbackSocket, initialPayload);
-          remoteState.pipePromise = pipeRemoteToWebSocket(
-            fallbackSocket,
-            server,
-            vlessResponseHeader,
-          );
-          return;
-        } catch (fallbackError) {
-          console.error(
-            JSON.stringify({
-              message: "proxyip fallback failed",
-              error:
-                fallbackError instanceof Error
-                  ? fallbackError.message
-                  : String(fallbackError),
-            }),
-          );
-          closeWebSocketSafely(server, 1011, "Upstream connection failed");
+      if (proxyIps.length > 0) {
+        const result = tryFallbackAt(0);
+        if (result.started) {
           return;
         }
       }
@@ -461,7 +597,8 @@ export function attachVlessSession(
       primarySocket,
       server,
       vlessResponseHeader,
-      proxyIp ? startProxyFallback : undefined,
+      clearEarlyBuffer,
+      proxyIps.length > 0 ? () => runFallbackLoop(0) : undefined,
     );
   };
 
@@ -475,6 +612,7 @@ export function attachVlessSession(
           }
 
           if (remoteState.socket) {
+            bufferEarlyChunk(chunk);
             await writeToSocket(remoteState.socket, chunk);
             return;
           }
@@ -529,6 +667,7 @@ export function attachVlessSession(
           );
         },
         async close() {
+          remoteState.closed = true;
           if (remoteState.dnsWriter) {
             await remoteState.dnsWriter.close();
             remoteState.dnsWriter = null;
@@ -540,6 +679,7 @@ export function attachVlessSession(
           }
         },
         async abort() {
+          remoteState.closed = true;
           if (remoteState.dnsWriter) {
             await remoteState.dnsWriter.abort().catch(() => undefined);
             remoteState.dnsWriter = null;
@@ -550,6 +690,7 @@ export function attachVlessSession(
       }),
     )
     .catch((error) => {
+      remoteState.closed = true;
       console.error(
         JSON.stringify({
           message: "vless websocket pipeline terminated",
@@ -567,7 +708,7 @@ export async function handleVlessWebSocket(
   deps: VlessHandlerDeps = {},
 ): Promise<Response> {
   const url = new URL(request.url);
-  const proxyIp = selectProxyIp(url, config);
+  const proxyIps = selectProxyIpCandidates(url, config);
 
   const webSocketPair = new WebSocketPair();
   const [client, server] = Object.values(webSocketPair);
@@ -584,7 +725,7 @@ export async function handleVlessWebSocket(
     );
   }
 
-  void attachVlessSession(server, earlyData, proxyIp, config, deps);
+  void attachVlessSession(server, earlyData, proxyIps, config, deps);
 
   return new Response(null, {
     status: 101,

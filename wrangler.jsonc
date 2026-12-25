@@ -18,7 +18,7 @@
   "vars": {
     "NODE_NAME": "KazumaVPN",
     "DOH_URL": "https://cloudflare-dns.com/dns-query",
-    "PROXY_IP": "",
+    "PROXY_IP": "bpb.yousef.isegaro.com:443,ProxyIP.NL.CMLiussss.net:443,ProxyIP.SE.CMLiussss.net:443",
     "CUSTOM_DOMAINS": ""
   }
 }

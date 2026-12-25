@@ -361,13 +361,18 @@ describe("decodeEarlyData & extractProxyIpOverride", () => {
     expect(decodeEarlyData(null)).toEqual({ earlyData: null, error: null });
   });
 
-  it("extracts proxyip from query or path", () => {
+  it("extracts proxyip from query, path, or %3F-encoded pathname", () => {
     expect(
       extractProxyIpOverride(new URL("https://example.com/ws?proxyip=1.2.3.4:8443")),
     ).toEqual({ host: "1.2.3.4", port: 8443 });
     expect(
       extractProxyIpOverride(new URL("https://example.com/proxyip=proxy.test:443")),
     ).toEqual({ host: "proxy.test", port: 443 });
+    expect(
+      extractProxyIpOverride(
+        new URL("https://example.com/ws%3Fed=2048%26proxyip=1.2.3.4:8443"),
+      ),
+    ).toEqual({ host: "1.2.3.4", port: 8443 });
   });
 });
 
@@ -396,7 +401,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     const calls: Array<{ hostname: string; port: number }> = [];
 
     const config = makeTestConfig();
-    const sessionPromise = attachVlessSession(mockWs.ws, null, null, config, {
+    const sessionPromise = attachVlessSession(mockWs.ws, null, [], config, {
       connectFn: (addr) => {
         calls.push(addr as { hostname: string; port: number });
         return mockSocket.socket;
@@ -443,7 +448,7 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     const sessionPromise = attachVlessSession(
       mockWs.ws,
       null,
-      { host: "fallback.example.com", port: 8443 },
+      [{ host: "fallback.example.com", port: 8443 }],
       config,
       {
         connectFn: (addr) => {
@@ -484,24 +489,30 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
     expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("FROM-FALLBACK");
   });
 
-  it("falls back to PROXY_IP when direct socket closes with zero incoming bytes", async () => {
-    const emptySocket = createMockSocket({ incomingChunks: [] });
-    const fallbackSocket = createMockSocket({
-      incomingChunks: [new TextEncoder().encode("RECOVERED")],
+  it("falls back across multiple PROXY_IP candidates when first returns 0 bytes", async () => {
+    const emptyDirect = createMockSocket({ incomingChunks: [] });
+    const emptyProxy1 = createMockSocket({ incomingChunks: [] });
+    const okProxy2 = createMockSocket({
+      incomingChunks: [new TextEncoder().encode("RECOVERED-2")],
     });
     const mockWs = createMockWebSocket();
     const calls: Array<{ hostname: string; port: number }> = [];
 
-    const config = makeTestConfig("proxy.backup.net:443");
+    const config = makeTestConfig("p1.example.com:443,p2.example.com:443");
     const sessionPromise = attachVlessSession(
       mockWs.ws,
       null,
-      { host: "proxy.backup.net", port: 443 },
+      [
+        { host: "p1.example.com", port: 443 },
+        { host: "p2.example.com", port: 443 },
+      ],
       config,
       {
         connectFn: (addr) => {
           calls.push(addr as { hostname: string; port: number });
-          return calls.length === 1 ? emptySocket.socket : fallbackSocket.socket;
+          if (calls.length === 1) return emptyDirect.socket;
+          if (calls.length === 2) return emptyProxy1.socket;
+          return okProxy2.socket;
         },
       },
     );
@@ -521,17 +532,68 @@ describe("attachVlessSession & handleVlessWebSocket", () => {
 
     expect(calls).toEqual([
       { hostname: "172.67.1.1", port: 443 },
+      { hostname: "p1.example.com", port: 443 },
+      { hostname: "p2.example.com", port: 443 },
+    ]);
+    expect(new TextDecoder().decode(okProxy2.written[0])).toBe("DATA");
+    expect(mockWs.sent).toHaveLength(1);
+    expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("RECOVERED-2");
+  });
+
+  it("replays buffered split-frame client handshake when direct socket closes with 0 bytes", async () => {
+    const emptySocket = createMockSocket({ incomingChunks: [], keepOpen: true });
+    const fallbackSocket = createMockSocket({
+      incomingChunks: [new TextEncoder().encode("TLS-OK")],
+    });
+    const mockWs = createMockWebSocket();
+    const calls: Array<{ hostname: string; port: number }> = [];
+
+    const config = makeTestConfig("proxy.backup.net:443");
+    const sessionPromise = attachVlessSession(
+      mockWs.ws,
+      null,
+      [{ host: "proxy.backup.net", port: 443 }],
+      config,
+      {
+        connectFn: (addr) => {
+          calls.push(addr as { hostname: string; port: number });
+          return calls.length === 1 ? emptySocket.socket : fallbackSocket.socket;
+        },
+      },
+    );
+
+    // Frame 1: VLESS header with empty payload
+    mockWs.emitMessage(
+      buildVlessPacket({
+        uuid: TEST_UUID,
+        command: 1,
+        port: 443,
+        addressType: 1,
+        addressBytes: new Uint8Array([172, 67, 1, 2]),
+      }),
+    );
+    // Frame 2: TLS ClientHello sent in a separate frame
+    mockWs.emitMessage(new TextEncoder().encode("CLIENT-HELLO"));
+    // Close direct socket with 0 incoming bytes to trigger fallback
+    await Promise.resolve();
+    await emptySocket.socket.close();
+
+    await sessionPromise;
+
+    expect(calls).toEqual([
+      { hostname: "172.67.1.2", port: 443 },
       { hostname: "proxy.backup.net", port: 443 },
     ]);
+    expect(new TextDecoder().decode(fallbackSocket.written[0])).toBe("CLIENT-HELLO");
     expect(mockWs.sent).toHaveLength(1);
-    expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("RECOVERED");
+    expect(new TextDecoder().decode(mockWs.sent[0].subarray(2))).toBe("TLS-OK");
   });
 
   it("closes WebSocket with code 1002 when VLESS UUID is invalid", async () => {
     const mockWs = createMockWebSocket();
     const config = makeTestConfig();
 
-    const sessionPromise = attachVlessSession(mockWs.ws, null, null, config);
+    const sessionPromise = attachVlessSession(mockWs.ws, null, [], config);
     mockWs.emitMessage(
       buildVlessPacket({
         uuid: OTHER_UUID,

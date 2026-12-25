@@ -61,19 +61,29 @@ describe("subscriptions", () => {
     const nodes = buildNodes(config, "kazuma.workers.dev");
     const json = JSON.parse(buildSingBoxConfig(nodes)) as {
       inbounds: Array<{ type: string; address: string[] }>;
-      dns: { servers: Array<{ tag: string }> };
-      outbounds: Array<{ type: string; tag: string; tls?: { alpn: string[] } }>;
+      dns: { servers: Array<{ tag: string; address: string }> };
+      outbounds: Array<{
+        type: string;
+        tag: string;
+        tls?: { alpn: string[] };
+        transport?: { path: string };
+      }>;
       route: { rules: Array<{ action?: string; protocol?: string }> };
     };
 
     expect(json.inbounds[0].type).toBe("tun");
     expect(json.inbounds[0].address).toContain("172.19.0.1/30");
     expect(json.dns.servers.length).toBeGreaterThanOrEqual(2);
+    expect(json.dns.servers.find((s) => s.tag === "remote-dns")?.address).toBe(
+      "https://8.8.8.8/dns-query",
+    );
     expect(json.outbounds.some((o) => o.type === "selector" && o.tag === "proxy")).toBe(true);
     expect(json.outbounds.some((o) => o.type === "urltest" && o.tag === "auto")).toBe(true);
     expect(json.outbounds.some((o) => o.type === "direct")).toBe(true);
     const vless = json.outbounds.find((o) => o.type === "vless");
     expect(vless?.tls?.alpn).toEqual(["http/1.1"]);
+    expect(vless?.transport?.path).toBe("/ws");
+    expect(vless?.transport?.path).not.toContain("ed=2048");
     expect(json.route.rules.some((r) => r.action === "sniff")).toBe(true);
     expect(json.route.rules.some((r) => r.protocol === "dns" && r.action === "hijack-dns")).toBe(
       true,
@@ -89,12 +99,20 @@ describe("subscriptions", () => {
     expect(yaml).toContain("type: vless");
     expect(yaml).toContain("max-early-data: 2048");
     expect(yaml).toContain("http/1.1");
+    expect(yaml).toContain("https://8.8.8.8/dns-query");
+    expect(yaml).not.toContain("ed=2048");
   });
 
   it("detects subscription format from query or User-Agent", () => {
     expect(
       detectSubscriptionFormat(new URL("https://x.dev/sub/a?format=clash"), "Safari"),
     ).toBe("clash");
+    expect(
+      detectSubscriptionFormat(
+        new URL("https://x.dev/sub/a"),
+        "HiddifyNext/5.9.15 (ios) like ClashMeta v2ray sing-box",
+      ),
+    ).toBe("v2ray");
     expect(
       detectSubscriptionFormat(new URL("https://x.dev/sub/a"), "SFI/1.12.0 sing-box"),
     ).toBe("singbox");

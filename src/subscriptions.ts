@@ -22,6 +22,30 @@ export function buildWsPath(proxyIpOverride?: ParsedProxyEndpoint | null): strin
   return `/ws?ed=2048&proxyip=${encodeURIComponent(formatted)}`;
 }
 
+export function buildSingBoxWsPath(
+  proxyIpOverride?: ParsedProxyEndpoint | null,
+): string {
+  if (!proxyIpOverride) {
+    return "/ws";
+  }
+  const formatted = proxyIpOverride.host.includes(":")
+    ? `[${proxyIpOverride.host}]:${proxyIpOverride.port}`
+    : `${proxyIpOverride.host}:${proxyIpOverride.port}`;
+  return `/ws?proxyip=${encodeURIComponent(formatted)}`;
+}
+
+function stripEdQueryParam(wsPath: string): string {
+  const qIdx = wsPath.indexOf("?");
+  if (qIdx === -1) {
+    return wsPath;
+  }
+  const pathname = wsPath.slice(0, qIdx);
+  const params = new URLSearchParams(wsPath.slice(qIdx + 1));
+  params.delete("ed");
+  const qs = params.toString();
+  return qs ? `${pathname}?${qs}` : pathname;
+}
+
 export function buildNodes(
   config: AppConfig,
   workerHostname: string,
@@ -110,7 +134,7 @@ export function buildSingBoxConfig(nodes: VlessNode[]): string {
     },
     transport: {
       type: "ws",
-      path: node.wsPath,
+      path: stripEdQueryParam(node.wsPath),
       headers: {
         Host: node.host,
       },
@@ -128,12 +152,12 @@ export function buildSingBoxConfig(nodes: VlessNode[]): string {
       servers: [
         {
           tag: "remote-dns",
-          address: "https://1.1.1.1/dns-query",
+          address: "https://8.8.8.8/dns-query",
           detour: "proxy",
         },
         {
           tag: "direct-dns",
-          address: "https://1.1.1.1/dns-query",
+          address: "https://8.8.8.8/dns-query",
           detour: "direct",
         },
       ],
@@ -207,7 +231,7 @@ export function buildClashConfig(nodes: VlessNode[]): string {
         `    alpn:`,
         `      - http/1.1`,
         `    ws-opts:`,
-        `      path: ${escapeYamlString(node.wsPath)}`,
+        `      path: ${escapeYamlString(stripEdQueryParam(node.wsPath))}`,
         `      headers:`,
         `        Host: ${escapeYamlString(node.host)}`,
         `      max-early-data: 2048`,
@@ -231,7 +255,8 @@ export function buildClashConfig(nodes: VlessNode[]): string {
     `  enable: true`,
     `  enhanced-mode: fake-ip`,
     `  nameserver:`,
-    `    - https://1.1.1.1/dns-query`,
+    `    - https://8.8.8.8/dns-query`,
+    `    - https://dns.quad9.net/dns-query`,
     ``,
     `proxies:`,
     proxiesYaml,
@@ -275,6 +300,9 @@ export function detectSubscriptionFormat(
   }
 
   const ua = userAgent.toLowerCase();
+  if (ua.includes("hiddify")) {
+    return "v2ray";
+  }
   if (ua.includes("sing-box") || ua.includes("sfi") || ua.includes("sfa")) {
     return "singbox";
   }
