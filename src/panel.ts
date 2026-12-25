@@ -634,7 +634,14 @@ export function renderPanelHtml(opts: PanelOptions): string {
           <div class="stat-value" id="stat-ping">— мс</div>
         </div>
       </div>
-      <button type="button" class="btn" id="btn-ping">Проверить задержку до узла</button>
+      <div class="copy-item" style="margin-bottom:12px;">
+        <div class="copy-head">
+          <strong>Выходной IP (Instagram / TikTok)</strong>
+          <span class="proto-pill" id="egress-code">—</span>
+        </div>
+        <div class="copy-val" id="egress-summary">Проверяю внешний адрес узла...</div>
+      </div>
+      <button type="button" class="btn" id="btn-ping">Проверить задержку и выходной IP</button>
     </section>
 
     <section class="card">
@@ -877,6 +884,26 @@ export function renderPanelHtml(opts: PanelOptions): string {
       showToast(customProxy ? "ProxyIP применён" : "ProxyIP сброшен");
     });
 
+    async function checkEgress() {
+      const codeEl = document.getElementById("egress-code");
+      const summaryEl = document.getElementById("egress-summary");
+      try {
+        const res = await fetch("/api/" + encodeURIComponent(STATE.secret) + "/egress", { cache: "no-store" });
+        const data = await res.json();
+        if (!data.ok) {
+          codeEl.textContent = "—";
+          summaryEl.textContent = data.error || "Не удалось определить выходной IP";
+          return;
+        }
+        codeEl.textContent = data.countryCode || "OK";
+        const parts = [data.country, data.city, data.ip, data.isp].filter(Boolean);
+        summaryEl.textContent = parts.join(" • ");
+      } catch {
+        codeEl.textContent = "—";
+        summaryEl.textContent = "Не удалось проверить выходной IP";
+      }
+    }
+
     async function measurePing() {
       const btn = document.getElementById("btn-ping");
       const pingEl = document.getElementById("stat-ping");
@@ -884,9 +911,12 @@ export function renderPanelHtml(opts: PanelOptions): string {
       btn.textContent = "Проверяю...";
       const start = performance.now();
       try {
-        const res = await fetch("/api/" + encodeURIComponent(STATE.secret) + "/ping", { cache: "no-store" });
+        const [pingRes] = await Promise.all([
+          fetch("/api/" + encodeURIComponent(STATE.secret) + "/ping", { cache: "no-store" }),
+          checkEgress(),
+        ]);
         const ms = Math.round(performance.now() - start);
-        const data = await res.json();
+        const data = await pingRes.json();
         pingEl.textContent = ms + " мс";
         if (data.colo) document.getElementById("stat-colo").textContent = data.colo;
         if (data.country) document.getElementById("stat-country").textContent = data.country;
@@ -896,7 +926,7 @@ export function renderPanelHtml(opts: PanelOptions): string {
         showToast("Не удалось проверить задержку");
       } finally {
         btn.disabled = false;
-        btn.textContent = "Проверить задержку до узла";
+        btn.textContent = "Проверить задержку и выходной IP";
       }
     }
 

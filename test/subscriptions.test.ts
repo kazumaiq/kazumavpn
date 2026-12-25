@@ -88,6 +88,9 @@ describe("subscriptions", () => {
     expect(json.route.rules.some((r) => r.protocol === "dns" && r.action === "hijack-dns")).toBe(
       true,
     );
+    expect(json.route.rules.some((r) => r.protocol === "quic" && r.action === "reject")).toBe(
+      true,
+    );
   });
 
   it("generates Clash Meta YAML profile", () => {
@@ -100,6 +103,7 @@ describe("subscriptions", () => {
     expect(yaml).toContain("max-early-data: 2048");
     expect(yaml).toContain("http/1.1");
     expect(yaml).toContain("https://8.8.8.8/dns-query");
+    expect(yaml).toContain("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
     expect(yaml).not.toContain("ed=2048");
   });
 

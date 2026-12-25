@@ -202,6 +202,7 @@ export function buildSingBoxConfig(nodes: VlessNode[]): string {
       rules: [
         { action: "sniff" },
         { protocol: "dns", action: "hijack-dns" },
+        { protocol: "quic", action: "reject" },
         { ip_is_private: true, outbound: "direct" },
       ],
     },
@@ -276,6 +277,7 @@ export function buildClashConfig(nodes: VlessNode[]): string {
     nodeNameLines,
     ``,
     `rules:`,
+    `  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`,
     `  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve`,
     `  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve`,
     `  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve`,

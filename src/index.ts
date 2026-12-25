@@ -192,6 +192,77 @@ export default {
         );
       }
 
+      // API Egress GeoIP: /api/<secret>/egress
+      const egressMatch = url.pathname.match(/^\/api\/([^/]+)\/egress$/);
+      if (egressMatch && egressMatch[1]) {
+        const token = safeDecodeSegment(egressMatch[1]);
+        if (!(await timingSafeEqualString(token, config.panelSecret))) {
+          return new Response("Not Found", { status: 404 });
+        }
+        const { colo } = getCfMeta(request);
+        try {
+          const geoRes = await fetch(
+            "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,as,query",
+            { signal: AbortSignal.timeout(4000) },
+          );
+          if (!geoRes.ok) {
+            throw new Error(`GeoIP HTTP ${geoRes.status}`);
+          }
+          const geo = (await geoRes.json()) as {
+            status?: string;
+            query?: string;
+            country?: string;
+            countryCode?: string;
+            city?: string;
+            isp?: string;
+            as?: string;
+          };
+          if (geo.status !== "success") {
+            throw new Error("GeoIP lookup returned non-success status");
+          }
+          return Response.json(
+            {
+              ok: true,
+              ip: geo.query ?? "",
+              country: geo.country ?? "",
+              countryCode: geo.countryCode ?? "",
+              city: geo.city ?? "",
+              isp: geo.isp ?? "",
+              as: geo.as ?? "",
+              colo,
+            },
+            {
+              status: 200,
+              headers: {
+                "Cache-Control": "no-store",
+                ...SECURITY_HEADERS,
+              },
+            },
+          );
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              message: "egress geoip check failed",
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          return Response.json(
+            {
+              ok: false,
+              error: "Не удалось определить выходной IP",
+              colo,
+            },
+            {
+              status: 502,
+              headers: {
+                "Cache-Control": "no-store",
+                ...SECURITY_HEADERS,
+              },
+            },
+          );
+        }
+      }
+
       // API QR SVG: /api/<secret>/qr?text=...
       const qrMatch = url.pathname.match(/^\/api\/([^/]+)\/qr$/);
       if (qrMatch && qrMatch[1]) {

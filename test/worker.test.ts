@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 
 const TEST_UUID = "123e4567-e89b-12d3-a456-426614174000";
@@ -139,5 +139,46 @@ describe("Worker fetch integration", () => {
       env,
     );
     expect(longQrRes.status).toBe(400);
+  });
+
+  it("serves egress GeoIP JSON behind token auth", async () => {
+    const env = makeEnv();
+
+    expect(
+      (await worker.fetch(new Request("https://kazuma.workers.dev/api/wrong-token/egress"), env))
+        .status,
+    ).toBe(404);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({
+        status: "success",
+        query: "104.28.1.2",
+        country: "Poland",
+        countryCode: "PL",
+        city: "Warsaw",
+        isp: "Cloudflare, Inc.",
+        as: "AS13335 Cloudflare, Inc.",
+      }),
+    );
+    try {
+      const egressRes = await worker.fetch(
+        new Request(`https://kazuma.workers.dev/api/${TEST_UUID}/egress`),
+        env,
+      );
+      expect(egressRes.status).toBe(200);
+      expect(egressRes.headers.get("Cache-Control")).toBe("no-store");
+      const data = (await egressRes.json()) as {
+        ok: boolean;
+        ip: string;
+        country: string;
+        countryCode: string;
+      };
+      expect(data.ok).toBe(true);
+      expect(data.ip).toBe("104.28.1.2");
+      expect(data.country).toBe("Poland");
+      expect(data.countryCode).toBe("PL");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
